@@ -1,0 +1,254 @@
+# Microservice SOA lab: everything in one file (ADR-0001).
+#   docker compose -f infra/docker-compose.yml up -d --build
+# UIs: Grafana :3000 | Jaeger :16686 | VictoriaMetrics :8428 | vmalert :8880
+#      Alertmanager :9093 | Mailpit :8025 | Alloy :12345 | Pyroscope :4040
+name: microservice-soa-lab
+
+x-app: &app
+  restart: unless-stopped
+  mem_limit: 768m
+  depends_on:
+    postgres:
+      condition: service_healthy
+    alloy:
+      condition: service_started
+  environment: &app-env
+    DB_URL: jdbc:postgresql://postgres:5432/lab
+    OTLP_TRACES_ENDPOINT: http://alloy:4318/v1/traces
+    # Replaces the value of the image to add the profiler (ADR-0013). Empty PROFILER_AGENT turns it off.
+    JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError --enable-native-access=ALL-UNNAMED ${PROFILER_AGENT--javaagent:/opt/pyroscope.jar}"
+    PYROSCOPE_SERVER_ADDRESS: http://pyroscope:4040
+    PYROSCOPE_FORMAT: jfr
+    PYROSCOPE_PROFILER_EVENT: itimer
+    PYROSCOPE_PROFILER_ALLOC: 512k
+    PYROSCOPE_PROFILER_LOCK: 10ms
+
+services:
+
+  # ============================ applications ============================
+
+  order-api:
+    container_name: order-api-soa_lab
+    <<: *app
+    build: ../src/order-api
+    image: soa-lab/order-api:local
+    ports: ["8081:8081"]
+    environment:
+      <<: *app-env
+      PYROSCOPE_APPLICATION_NAME: order-api
+      # order-api coordinates the order and calls the others by their Compose DNS name (ADR-0007).
+      INVENTORY_URL: http://inventory-ms:8083
+      PAYMENT_URL: http://payment-ms:8082
+      DELIVERY_URL: http://delivery-ms:8084
+      DB_USER: order_api
+      DB_PASSWORD: ${ORDER_API_DB_PASSWORD:-order_api}
+
+  payment-ms:
+    container_name: payment-ms-soa_lab
+    <<: *app
+    build: ../src/payment-ms
+    image: soa-lab/payment-ms:local
+    ports: ["8082:8082"]
+    environment:
+      <<: *app-env
+      PYROSCOPE_APPLICATION_NAME: payment-ms
+      DB_USER: payment_ms
+      DB_PASSWORD: ${PAYMENT_MS_DB_PASSWORD:-payment_ms}
+
+  inventory-ms:
+    container_name: inventory-ms-soa_lab
+    <<: *app
+    build: ../src/inventory-ms
+    image: soa-lab/inventory-ms:local
+    ports: ["8083:8083"]
+    environment:
+      <<: *app-env
+      PYROSCOPE_APPLICATION_NAME: inventory-ms
+      DB_USER: inventory_ms
+      DB_PASSWORD: ${INVENTORY_MS_DB_PASSWORD:-inventory_ms}
+
+  delivery-ms:
+    container_name: delivery-ms-soa_lab
+    <<: *app
+    build: ../src/delivery-ms
+    image: soa-lab/delivery-ms:local
+    ports: ["8084:8084"]
+    environment:
+      <<: *app-env
+      PYROSCOPE_APPLICATION_NAME: delivery-ms
+      DB_USER: delivery_ms
+      DB_PASSWORD: ${DELIVERY_MS_DB_PASSWORD:-delivery_ms}
+
+  notification-ms:
+    container_name: notification-ms-soa_lab
+    <<: *app
+    build: ../src/notification-ms
+    image: soa-lab/notification-ms:local
+    ports: ["8085:8085"]
+    environment:
+      <<: *app-env
+      PYROSCOPE_APPLICATION_NAME: notification-ms
+      DB_USER: notification_ms
+      DB_PASSWORD: ${NOTIFICATION_MS_DB_PASSWORD:-notification_ms}
+      MAIL_HOST: mailpit
+      MAIL_PORT: 1025
+
+  # ============================ data ============================
+
+  postgres:
+    container_name: postgres-soa_lab
+    image: postgres:18.6-alpine
+    restart: unless-stopped
+    ports: ["5432:5432"]
+    environment:
+      POSTGRES_DB: lab
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      ORDER_API_DB_PASSWORD: ${ORDER_API_DB_PASSWORD:-order_api}
+      PAYMENT_MS_DB_PASSWORD: ${PAYMENT_MS_DB_PASSWORD:-payment_ms}
+      INVENTORY_MS_DB_PASSWORD: ${INVENTORY_MS_DB_PASSWORD:-inventory_ms}
+      DELIVERY_MS_DB_PASSWORD: ${DELIVERY_MS_DB_PASSWORD:-delivery_ms}
+      NOTIFICATION_MS_DB_PASSWORD: ${NOTIFICATION_MS_DB_PASSWORD:-notification_ms}
+      EXPORTER_DB_PASSWORD: ${EXPORTER_DB_PASSWORD:-exporter}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d lab"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  mailpit:
+    container_name: mailpit-soa_lab
+    image: axllent/mailpit:v1.35.1
+    restart: unless-stopped
+    ports: ["8025:8025", "1025:1025"]
+
+  # ============================ exporters ============================
+
+  postgres-exporter:
+    container_name: postgres-exporter-soa_lab
+    image: prometheuscommunity/postgres-exporter:v0.21.1
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_URI: postgres:5432/lab?sslmode=disable
+      DATA_SOURCE_USER: exporter
+      DATA_SOURCE_PASS: ${EXPORTER_DB_PASSWORD:-exporter}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ============================ observability ============================
+
+  alloy:
+    container_name: alloy-soa_lab
+    image: grafana/alloy:v1.23.0
+    restart: unless-stopped
+    privileged: true   # the embedded cAdvisor reads the cgroups of every container (ADR-0012)
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    ports:
+      - "12345:12345"   # Alloy UI
+      - "4317:4317"     # OTLP gRPC (apps run from the IDE)
+      - "4318:4318"     # OTLP HTTP
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run:/var/run:ro   # docker.sock
+      - /:/rootfs:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+    depends_on: [victoriametrics, loki, jaeger]
+
+  victoriametrics:
+    container_name: victoriametrics-soa_lab
+    image: victoriametrics/victoria-metrics:v1.158.0
+    restart: unless-stopped
+    command:
+      - -storageDataPath=/storage
+      - -retentionPeriod=15d
+    ports: ["8428:8428"]
+    volumes:
+      - vm-data:/storage
+
+  vmalert:
+    container_name: vmalert-soa_lab
+    image: victoriametrics/vmalert:v1.158.0
+    restart: unless-stopped
+    command:
+      - -datasource.url=http://victoriametrics:8428
+      - -remoteRead.url=http://victoriametrics:8428
+      - -remoteWrite.url=http://victoriametrics:8428
+      - -notifier.url=http://alertmanager:9093
+      - -rule=/etc/vmalert/*.yml
+      - -evaluationInterval=15s
+    ports: ["8880:8880"]
+    volumes:
+      - ./victoriametrics/alerts.yml:/etc/vmalert/alerts.yml:ro
+    depends_on: [victoriametrics, alertmanager]
+
+  alertmanager:
+    container_name: alertmanager-soa_lab
+    image: prom/alertmanager:v0.35.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --cluster.listen-address=   # single instance, no gossip cluster
+    ports: ["9093:9093"]
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+
+  loki:
+    container_name: loki-soa_lab
+    image: grafana/loki:3.7.11
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    ports: ["3100:3100"]
+    volumes:
+      - ./loki/loki.yaml:/etc/loki/loki.yaml:ro
+      - loki-data:/loki
+
+  jaeger:
+    container_name: jaeger-soa_lab
+    # 2.21+ dropped the v1 HTTP API that Grafana's Jaeger datasource still calls (ADR-0005).
+    image: jaegertracing/jaeger:2.20.0
+    restart: unless-stopped
+    ports: ["16686:16686"]   # UI; OTLP 4317/4318 only on the internal network (Alloy sends here)
+
+  pyroscope:
+    container_name: pyroscope-soa_lab
+    image: grafana/pyroscope:2.5.1
+    restart: unless-stopped
+    ports: ["4040:4040"]
+    environment:
+      PYROSCOPE_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - pyroscope-data:/data
+
+  grafana:
+    container_name: grafana-soa_lab
+    image: grafana/grafana:13.4.0
+    restart: unless-stopped
+    ports: ["3000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/services-overview.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on: [victoriametrics, loki, jaeger, alertmanager, pyroscope]
+
+volumes:
+  postgres-data:
+  vm-data:
+  loki-data:
+  pyroscope-data:
+  grafana-data:

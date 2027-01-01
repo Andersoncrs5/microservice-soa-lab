@@ -1,0 +1,121 @@
+# vmalert rules (ADR-0008). Evaluated against VictoriaMetrics, fired to Alertmanager.
+groups:
+  - name: services
+    rules:
+      - alert: ServiceDown
+        expr: up{job="spring-apps"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.service }} is down"
+          description: "Alloy could not scrape {{ $labels.service }} for 1 minute."
+
+      - alert: HighHttp5xxRate
+        expr: |
+          sum by (service) (rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
+            / sum by (service) (rate(http_server_requests_seconds_count[5m])) > 0.05
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }}: more than 5% of HTTP requests fail"
+          description: "5xx ratio is {{ $value | humanizePercentage }}."
+
+      - alert: HighHeapUsage
+        expr: |
+          sum by (service) (jvm_memory_used_bytes{area="heap"})
+            / sum by (service) (jvm_memory_max_bytes{area="heap"} > 0) > 0.9
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }}: heap above 90%"
+
+      - alert: ServiceRestarted
+        expr: changes_prometheus(process_start_time_seconds{job="spring-apps"}[10m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }} restarted {{ $value }} times in 10m"
+
+      - alert: DatabasePoolExhausted
+        expr: hikaricp_connections_pending > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }}: {{ $value }} threads wait for a database connection"
+
+  - name: containers
+    rules:
+      - alert: ContainerOomKilled
+        expr: increase(container_oom_events_total[10m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.service }}: the kernel killed a process for lack of memory"
+
+      - alert: ContainerMemoryNearLimit
+        expr: container_memory_working_set_bytes / (container_spec_memory_limit_bytes > 0) > 0.9
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }} uses {{ $value | humanizePercentage }} of its memory limit"
+
+  - name: resilience4j
+    rules:
+      - alert: CircuitBreakerOpen
+        expr: resilience4j_circuitbreaker_state{state=~"open|forced_open"} == 1
+        for: 30s
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }}: circuit breaker {{ $labels.name }} is {{ $labels.state }}"
+          description: "Calls through {{ $labels.name }} are being short-circuited."
+
+      - alert: CircuitBreakerHalfOpenTooLong
+        expr: resilience4j_circuitbreaker_state{state="half_open"} == 1
+        for: 5m
+        labels: { severity: info }
+        annotations:
+          summary: "{{ $labels.service }}: circuit breaker {{ $labels.name }} stuck in half_open"
+
+      - alert: CircuitBreakerHighFailureRate
+        expr: resilience4j_circuitbreaker_failure_rate > 30
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }}: {{ $labels.name }} failure rate at {{ $value }}%"
+
+      - alert: RetriesExhausted
+        expr: sum by (service, name) (increase(resilience4j_retry_calls_total{kind="failed_with_retry"}[5m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }}: retry {{ $labels.name }} gave up {{ $value }} times in 5m"
+
+  - name: postgres
+    rules:
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Postgres is down"
+
+      - alert: PostgresTooManyConnections
+        expr: |
+          sum(pg_stat_activity_count) / scalar(max(pg_settings_max_connections)) > 0.8
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Postgres is using {{ $value | humanizePercentage }} of max_connections"
+
+      - alert: PostgresDeadlocks
+        expr: increase(pg_stat_database_deadlocks{datname="lab"}[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Postgres broke {{ $value }} deadlocks in 5m"
+
+  - name: observability
+    rules:
+      - alert: ObservabilityDown
+        expr: up{job=~"observability|cadvisor|postgres-exporter"} == 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }} {{ $labels.service }} is not being scraped"
+          description: "Dashboards and alerts that depend on it are blind."
