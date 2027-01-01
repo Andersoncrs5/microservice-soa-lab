@@ -1,0 +1,76 @@
+spring:
+  application:
+    name: order-api
+
+  # One Postgres database, one schema + one user per service (ADR-0006).
+  # Defaults point at localhost so the service also runs from the IDE.
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/lab}
+    username: ${DB_USER:order_api}
+    password: ${DB_PASSWORD:order_api}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: update
+    properties:
+      hibernate:
+        default_schema: order_api
+
+  # Every call to another service needs a limit, or a slow one blocks the order.
+  http:
+    clients:
+      connect-timeout: 1s
+      read-timeout: 2s
+
+server:
+  port: 8081
+
+# Addresses of the services that order-api calls (ADR-0007). In Compose they come from the environment.
+services:
+  inventory:
+    url: ${INVENTORY_URL:http://localhost:8083}
+  payment:
+    url: ${PAYMENT_URL:http://localhost:8082}
+  delivery:
+    url: ${DELIVERY_URL:http://localhost:8084}
+
+# Logs: JSON on stdout, Alloy ships them to Loki (ADR-0004).
+logging:
+  structured:
+    format:
+      console: logstash
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info, prometheus, metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+        http.client.requests: true
+  # Metrics are scraped from /actuator/prometheus (ADR-0003), so no OTLP push for metrics or logs.
+  otlp:
+    metrics:
+      export:
+        enabled: false
+  logging:
+    export:
+      otlp:
+        enabled: false
+  # Traces: OTLP over HTTP to Alloy, which forwards to Jaeger (ADR-0005).
+  tracing:
+    sampling:
+      probability: 1.0
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          endpoint: ${OTLP_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
